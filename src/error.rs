@@ -128,6 +128,9 @@ pub enum AppError {
     #[error("Expired code")]
     ExpiredCode,
 
+    #[error("Failed to deliver the verification code")]
+    CodeDeliveryFailure,
+
     #[error("Limit exceeded")]
     LimitExceeded,
 
@@ -202,6 +205,9 @@ impl IntoResponse for AppError {
             AppError::GroupNotFound => (StatusCode::BAD_REQUEST, "ResourceNotFoundException"),
             AppError::GroupAlreadyExists => (StatusCode::BAD_REQUEST, "GroupExistsException"),
             AppError::ExpiredCode => (StatusCode::BAD_REQUEST, "ExpiredCodeException"),
+            AppError::CodeDeliveryFailure => {
+                (StatusCode::BAD_REQUEST, "CodeDeliveryFailureException")
+            }
             AppError::LimitExceeded => (StatusCode::BAD_REQUEST, "LimitExceededException"),
             AppError::InvalidParameter(_) => (StatusCode::BAD_REQUEST, "InvalidParameterException"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalErrorException"),

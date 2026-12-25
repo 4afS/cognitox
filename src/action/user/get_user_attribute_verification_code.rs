@@ -2,18 +2,17 @@
 //!
 //! <https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_GetUserAttributeVerificationCode.html>
 
-use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     error::{AppError, Result},
     storage::Storage,
-    types::ConfirmationCode,
 };
 
 use super::helpers::{
-    generate_confirmation_code, mask_email, mask_phone_number, verify_and_extract_active_user_id,
+    issue_attribute_verification_code, mask_email, mask_phone_number,
+    verify_and_extract_active_user_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -39,44 +38,33 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
         .await
         .ok_or(AppError::UserNotFound)?;
 
-    // Determine delivery details based on attribute
-    let (destination, delivery_medium) = match req.attribute_name.as_str() {
-        "email" => {
-            let dest = user.email.as_deref().map(mask_email).ok_or_else(|| {
-                AppError::InvalidParameter("User does not have an email attribute".to_string())
-            })?;
-            (dest, "EMAIL")
-        }
-        "phone_number" => {
-            let dest = user
-                .phone_number
-                .as_deref()
-                .map(mask_phone_number)
-                .ok_or_else(|| {
-                    AppError::InvalidParameter(
-                        "User does not have a phone_number attribute".to_string(),
-                    )
-                })?;
-            (dest, "SMS")
-        }
-        _ => {
-            return Err(AppError::InvalidParameter(format!(
-                "Invalid attribute name: {}",
+    let (current, delivery_medium, mask): (_, _, fn(&str) -> String) =
+        match req.attribute_name.as_str() {
+            "email" => (&user.email, "EMAIL", mask_email),
+            "phone_number" => (&user.phone_number, "SMS", mask_phone_number),
+            _ => {
+                return Err(AppError::InvalidParameter(format!(
+                    "Invalid attribute name: {}",
+                    req.attribute_name
+                )));
+            }
+        };
+
+    // The code verifies a value that waits for verification, if there is one,
+    // so it goes there and not to the value still in effect.
+    let recipient = storage
+        .get_pending_attribute_update(&user.id, &req.attribute_name)
+        .await
+        .or_else(|| current.clone())
+        .ok_or_else(|| {
+            AppError::InvalidParameter(format!(
+                "User does not have attribute {}",
                 req.attribute_name
-            )));
-        }
-    };
+            ))
+        })?;
 
-    // Generate verification code after the attribute is known to be deliverable.
-    let code = generate_confirmation_code();
-    let confirmation_code = ConfirmationCode {
-        user_id: user.id,
-        attribute_name: Some(req.attribute_name.clone()),
-        code: code.clone(),
-        expires_at: Utc::now() + Duration::hours(24),
-    };
-
-    storage.save_confirmation_code(confirmation_code).await;
+    issue_attribute_verification_code(storage, &user, &req.attribute_name, &recipient).await?;
+    let destination = mask(&recipient);
 
     Ok(json!({
         "CodeDeliveryDetails": {

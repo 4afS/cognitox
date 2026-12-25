@@ -112,6 +112,7 @@ http://localhost:9229/admin/
 | `COGNITOX_DATA_FILE` | `cognitox-data.json` | Path to persist emulator state (JSON snapshot) when storage mode is `persistent`. |
 | `COGNITOX_ISSUER_BASE_URL` | `http://localhost:<COGNITOX_PORT>` | Base URL for the JWT `iss` claim, which is `<base>/<user pool id>` as in Cognito, and for OpenID discovery. |
 | `COGNITOX_SEED_FILE` | *(unset)* | JSON file of user pools and clients to create at startup with fixed IDs. See [Seeding](#seeding). |
+| `COGNITOX_VERIFICATION_OUTBOX_FILE` | *(unset)* | File that receives attribute verification codes. See [Verification outbox](#verification-outbox). |
 
 ### Persistence
 
@@ -158,6 +159,18 @@ Cognito assigns user pool and client IDs itself, so they cannot be written into 
 ```bash
 COGNITOX_SEED_FILE=./seed.json cargo run
 ```
+
+### Verification outbox
+
+No email or SMS is sent. To let end-to-end tests complete an email address or phone number change, set `COGNITOX_VERIFICATION_OUTBOX_FILE`: each code issued by `UpdateUserAttributes` and `GetUserAttributeVerificationCode` is appended to that file as one JSON object per line. The first code creates the file.
+
+```json
+{"userPoolId":"us-east-1_LocalPool","sub":"…","attributeName":"email","destination":"new@example.com","code":"ABCD-EFGH-JKLM-NPQR-STUV","expiresAt":"2026-01-02T03:04:05Z"}
+```
+
+The file holds unmasked addresses and usable codes, so keep it out of logs and artifacts. If it cannot be written, the request fails with `CodeDeliveryFailureException` and the attribute stays as it was. Sign-up and password reset codes are not written to it.
+
+In a user pool with `UserAttributeUpdateSettings.AttributesRequireVerificationBeforeUpdate`, the old value stays in effect until `VerifyUserAttribute` receives the code.
 
 ## API Coverage
 

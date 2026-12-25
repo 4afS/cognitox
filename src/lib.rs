@@ -3,6 +3,7 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod jwt;
+pub mod outbox;
 pub mod seed;
 pub mod storage;
 pub mod types;

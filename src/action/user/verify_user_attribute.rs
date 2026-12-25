@@ -12,7 +12,9 @@ use crate::{
     types::UserAttribute,
 };
 
-use super::helpers::{normalize_confirmation_code, verify_and_extract_active_user_id};
+use super::helpers::{
+    apply_user_attribute_updates, normalize_confirmation_code, verify_and_extract_active_user_id,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -27,9 +29,9 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
         .map_err(|e| AppError::InvalidParameter(format!("Invalid request: {}", e)))?;
 
     // Validate attribute name
-    let verified_attr_name = match req.attribute_name.as_str() {
-        "email" => "email_verified",
-        "phone_number" => "phone_number_verified",
+    let (attribute_name, verified_attr_name) = match req.attribute_name.as_str() {
+        "email" => ("email", "email_verified"),
+        "phone_number" => ("phone_number", "phone_number_verified"),
         _ => {
             return Err(AppError::InvalidParameter(format!(
                 "Invalid attribute name for verification: {}",
@@ -68,6 +70,36 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
         return Err(AppError::InvalidConfirmationCode);
     }
 
+    // A value that was waiting for this verification takes effect now.
+    if let Some(value) = storage
+        .get_pending_attribute_update(&user_id, attribute_name)
+        .await
+    {
+        apply_user_attribute_updates(
+            &mut user,
+            [UserAttribute {
+                name: attribute_name.to_string(),
+                value: Some(value),
+            }],
+        );
+    }
+
+    // Once verified the value is a sign-in alias, so nobody else may hold it.
+    // On a conflict the value keeps waiting: dropping it would let the same
+    // code confirm the old value on a second try.
+    let value = match attribute_name {
+        "email" => user.email.as_deref(),
+        _ => user.phone_number.as_deref(),
+    };
+    if let Some(value) = value
+        && storage
+            .get_user_by_alias(&user.user_pool_id, value)
+            .await
+            .is_some_and(|owner| owner.id != user_id)
+    {
+        return Err(AppError::AliasExists(attribute_name));
+    }
+
     // Code is valid, mark the attribute as verified
     // Remove existing verified attribute if present
     user.attributes
@@ -82,6 +114,10 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
     user.last_modified_date = Utc::now();
 
     storage.update_user(user).await;
+
+    storage
+        .delete_pending_attribute_update(&user_id, attribute_name)
+        .await;
 
     // Delete the used confirmation code
     storage.delete_confirmation_code(&user_id).await;

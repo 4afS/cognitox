@@ -10,13 +10,13 @@ use crate::{
     action::io::parse_request,
     error::{AppError, Result},
     storage::Storage,
-    types::{AutoVerifiedAttribute, UserAttribute},
+    types::{AutoVerifiedAttribute, User, UserAttribute, UserPool},
     validation::{validate_email, validate_phone_number},
 };
 
 use super::helpers::{
-    apply_user_attribute_updates, mask_email, mask_phone_number, upsert_user_attribute,
-    verify_and_extract_active_user_id,
+    apply_user_attribute_updates, find_user_attribute_value, issue_attribute_verification_code,
+    mask_email, mask_phone_number, upsert_user_attribute, verify_and_extract_active_user_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +26,61 @@ struct Request {
     user_attributes: Vec<UserAttribute>,
     #[serde(default)]
     client_metadata: Option<std::collections::HashMap<String, String>>,
+}
+
+/// An email address or phone number, the two attributes Cognito verifies.
+struct Verifiable {
+    name: &'static str,
+    kind: AutoVerifiedAttribute,
+}
+
+const VERIFIABLE: [Verifiable; 2] = [
+    Verifiable {
+        name: "email",
+        kind: AutoVerifiedAttribute::Email,
+    },
+    Verifiable {
+        name: "phone_number",
+        kind: AutoVerifiedAttribute::PhoneNumber,
+    },
+];
+
+impl Verifiable {
+    fn current<'a>(&self, user: &'a User) -> Option<&'a str> {
+        match self.kind {
+            AutoVerifiedAttribute::Email => user.email.as_deref(),
+            AutoVerifiedAttribute::PhoneNumber => user.phone_number.as_deref(),
+        }
+    }
+
+    fn delivery_details(&self, value: &str) -> Value {
+        let (medium, destination) = match self.kind {
+            AutoVerifiedAttribute::Email => ("EMAIL", mask_email(value)),
+            AutoVerifiedAttribute::PhoneNumber => ("SMS", mask_phone_number(value)),
+        };
+        json!({
+            "AttributeName": self.name,
+            "DeliveryMedium": medium,
+            "Destination": destination
+        })
+    }
+}
+
+fn auto_verifies(pool: &UserPool, kind: AutoVerifiedAttribute) -> bool {
+    pool.auto_verified_attributes
+        .as_ref()
+        .is_some_and(|attributes| attributes.contains(&kind))
+}
+
+fn verifies_before_update(pool: &UserPool, kind: AutoVerifiedAttribute) -> bool {
+    pool.user_attribute_update_settings
+        .as_ref()
+        .and_then(|settings| {
+            settings
+                .attributes_require_verification_before_update
+                .as_ref()
+        })
+        .is_some_and(|attributes| attributes.contains(&kind))
 }
 
 pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
@@ -62,7 +117,30 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
         }
     }
 
-    let changes = apply_user_attribute_updates(&mut user, req.user_attributes);
+    // With `AttributesRequireVerificationBeforeUpdate` a new value does not
+    // touch the user until its code comes back. Resubmitting the current value
+    // changes nothing.
+    let mut updates = req.user_attributes;
+    let mut code_delivery_details_list = Vec::new();
+    for verifiable in &VERIFIABLE {
+        if !verifies_before_update(&pool, verifiable.kind) {
+            continue;
+        }
+        let Some(new_value) = find_user_attribute_value(&updates, verifiable.name) else {
+            continue;
+        };
+        updates.retain(|attribute| attribute.name != verifiable.name);
+        if verifiable.current(&user) == Some(new_value.as_str()) {
+            continue;
+        }
+        issue_attribute_verification_code(storage, &user, verifiable.name, &new_value).await?;
+        code_delivery_details_list.push(verifiable.delivery_details(&new_value));
+        storage
+            .set_pending_attribute_update(&user.id, verifiable.name, new_value)
+            .await;
+    }
+
+    let changes = apply_user_attribute_updates(&mut user, updates);
 
     if changes.email_updated && !changes.email_verified_explicit {
         upsert_user_attribute(
@@ -79,32 +157,17 @@ pub async fn handler(storage: &Storage, body: Value) -> Result<Value> {
         );
     }
 
-    let mut code_delivery_details_list = Vec::new();
-    if changes.email_updated
-        && pool
-            .auto_verified_attributes
-            .as_ref()
-            .is_some_and(|attrs| attrs.contains(&AutoVerifiedAttribute::Email))
-        && let Some(email) = user.email.as_deref()
+    for (verifiable, updated) in VERIFIABLE
+        .iter()
+        .zip([changes.email_updated, changes.phone_updated])
     {
-        code_delivery_details_list.push(json!({
-            "AttributeName": "email",
-            "DeliveryMedium": "EMAIL",
-            "Destination": mask_email(email)
-        }));
-    }
-    if changes.phone_updated
-        && pool
-            .auto_verified_attributes
-            .as_ref()
-            .is_some_and(|attrs| attrs.contains(&AutoVerifiedAttribute::PhoneNumber))
-        && let Some(phone_number) = user.phone_number.as_deref()
-    {
-        code_delivery_details_list.push(json!({
-            "AttributeName": "phone_number",
-            "DeliveryMedium": "SMS",
-            "Destination": mask_phone_number(phone_number)
-        }));
+        if updated
+            && auto_verifies(&pool, verifiable.kind)
+            && let Some(value) = verifiable.current(&user)
+        {
+            issue_attribute_verification_code(storage, &user, verifiable.name, value).await?;
+            code_delivery_details_list.push(verifiable.delivery_details(value));
+        }
     }
 
     user.last_modified_date = Utc::now();

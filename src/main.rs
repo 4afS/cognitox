@@ -55,6 +55,10 @@ struct Cli {
     #[bpaf(long, env("COGNITOX_SEED_FILE"), argument("FILE"))]
     seed_file: Option<PathBuf>,
 
+    /// File to append attribute verification codes to, one JSON object per line.
+    #[bpaf(long, env("COGNITOX_VERIFICATION_OUTBOX_FILE"), argument("FILE"))]
+    verification_outbox_file: Option<PathBuf>,
+
     /// Log level filter (e.g. "debug", "cognitox=debug,tower_http=info")
     #[bpaf(short, long, env("RUST_LOG"), argument("FILTER"))]
     log_level: Option<String>,
@@ -121,10 +125,15 @@ async fn main() {
     }
 
     // Initialize storage
-    let storage = Arc::new(Storage::with_config(storage_config).unwrap_or_else(|e| {
+    let mut storage = Storage::with_config(storage_config).unwrap_or_else(|e| {
         tracing::error!("Failed to initialize storage: {e}");
         std::process::exit(1);
-    }));
+    });
+    if let Some(path) = &cli.verification_outbox_file {
+        storage = storage.with_verification_outbox(path.clone());
+        tracing::info!("Verification outbox: {}", path.display());
+    }
+    let storage = Arc::new(storage);
 
     tracing::info!("Storage backend: {}", storage.backend_description());
 
@@ -210,6 +219,7 @@ mod tests {
             storage_mode: DEFAULT_STORAGE_MODE.to_string(),
             data_file: None,
             seed_file: None,
+            verification_outbox_file: None,
             log_level: None,
         }
     }

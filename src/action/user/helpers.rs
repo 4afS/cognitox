@@ -1,6 +1,7 @@
 //! Shared helper functions for user domain
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -10,8 +11,9 @@ use uuid::Uuid;
 use crate::{
     error::AppError,
     jwt,
+    outbox::VerificationMessage,
     storage::Storage,
-    types::{Device, User, UserAttribute, UserPoolClient},
+    types::{ConfirmationCode, Device, User, UserAttribute, UserPoolClient},
 };
 
 pub const SOFTWARE_TOKEN_MFA_FACTOR: &str = "SOFTWARE_TOKEN_MFA";
@@ -59,6 +61,49 @@ pub fn generate_confirmation_code() -> String {
         &code[12..16],
         &code[16..20]
     )
+}
+
+/// Issue the code that verifies `attribute_name`, addressed to `destination`,
+/// replacing any earlier code of the user. When delivery fails the earlier
+/// code stays valid.
+pub async fn issue_attribute_verification_code(
+    storage: &Storage,
+    user: &User,
+    attribute_name: &str,
+    destination: &str,
+) -> crate::error::Result<()> {
+    let code = generate_confirmation_code();
+    let expires_at = Utc::now() + Duration::hours(24);
+
+    if let Some(outbox) = storage.verification_outbox() {
+        outbox
+            .deliver(&VerificationMessage {
+                user_pool_id: &user.user_pool_id,
+                sub: user.id,
+                attribute_name,
+                destination,
+                code: &code,
+                expires_at,
+            })
+            .map_err(|e| {
+                tracing::error!("{e}");
+                AppError::CodeDeliveryFailure
+            })?;
+    }
+    tracing::debug!(
+        "Verification code for {attribute_name} of {}: {code}",
+        user.username
+    );
+
+    storage
+        .save_confirmation_code(ConfirmationCode {
+            user_id: user.id,
+            attribute_name: Some(attribute_name.to_string()),
+            code,
+            expires_at,
+        })
+        .await;
+    Ok(())
 }
 
 /// Normalize a confirmation code by removing dashes and converting to uppercase

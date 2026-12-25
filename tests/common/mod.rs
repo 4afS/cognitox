@@ -68,6 +68,10 @@ impl TestClient {
         }
     }
 
+    pub fn with_storage(storage: Storage) -> Self {
+        Self { storage }
+    }
+
     /// Make a Cognito API request and return just the JSON body (for success cases)
     pub async fn cognito_request(&self, target: &str, body: Value) -> Value {
         let (status, json) = self.request(target, body).await;

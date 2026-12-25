@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 use tracing::error;
 
 use crate::config::{StorageConfig, StorageMode};
+use crate::outbox::VerificationOutbox;
 use crate::types::{
     AuthEvent, AuthorizationCode, BrandingId, ClientId, ConfirmationCode, Device, DomainPrefix,
     FederatedUserLink, Group, GroupName, IdentityProvider, ManagedLoginBranding, PasswordResetCode,
@@ -128,6 +129,7 @@ pub struct Storage {
     group_store: Arc<RwLock<GroupStore>>,
     branding_store: Arc<RwLock<BrandingStore>>,
     backend: Arc<dyn PersistenceBackend>,
+    verification_outbox: Option<Arc<VerificationOutbox>>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -176,6 +178,10 @@ struct PrincipalStore {
     federated_user_links: HashMap<(UserPoolId, ProviderUserIdentifier), FederatedUserLink>,
     #[serde(default)]
     access_tokens_invalid_before: HashMap<UserId, chrono::DateTime<chrono::Utc>>,
+    /// New attribute values waiting for their verification code, in user
+    /// pools that verify an email address or phone number before changing it.
+    #[serde(default)]
+    pending_attribute_updates: HashMap<(UserId, String), String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -318,9 +324,21 @@ impl Storage {
             group_store: Arc::new(RwLock::new(initial_state.group_store)),
             branding_store: Arc::new(RwLock::new(initial_state.branding_store)),
             backend,
+            verification_outbox: None,
         };
         storage.start_auto_persist_loop();
         Ok(storage)
+    }
+
+    /// Also write attribute verification codes to a file; see
+    /// [`crate::outbox`].
+    pub fn with_verification_outbox(mut self, path: PathBuf) -> Self {
+        self.verification_outbox = Some(Arc::new(VerificationOutbox::new(path)));
+        self
+    }
+
+    pub fn verification_outbox(&self) -> Option<&VerificationOutbox> {
+        self.verification_outbox.as_deref()
     }
 
     /// Backward-compatible constructor: `None` → memory, `Some(path)` → persistent with default interval.
@@ -515,6 +533,9 @@ impl Storage {
             principal_store.users.remove(uid);
             principal_store.confirmation_codes.remove(uid);
             principal_store.password_reset_codes.remove(uid);
+            principal_store
+                .pending_attribute_updates
+                .retain(|(user_id, _), _| user_id != uid);
             principal_store
                 .devices
                 .retain(|(device_uid, _), _| device_uid != uid);
@@ -1063,6 +1084,9 @@ impl Storage {
             principal_store.confirmation_codes.remove(id);
             principal_store.password_reset_codes.remove(id);
             principal_store
+                .pending_attribute_updates
+                .retain(|(user_id, _), _| user_id != id);
+            principal_store
                 .devices
                 .retain(|(user_id, _), _| user_id != id);
             principal_store.user_auth_factors.remove(id);
@@ -1199,6 +1223,33 @@ impl Storage {
     pub async fn delete_confirmation_code(&self, user_id: &UserId) {
         let mut store = self.principal_store.write().await;
         store.confirmation_codes.remove(user_id);
+    }
+
+    /// Hold a new attribute value until its verification code comes back.
+    pub async fn set_pending_attribute_update(&self, user_id: &UserId, name: &str, value: String) {
+        let mut store = self.principal_store.write().await;
+        store
+            .pending_attribute_updates
+            .insert((*user_id, name.to_string()), value);
+    }
+
+    pub async fn get_pending_attribute_update(
+        &self,
+        user_id: &UserId,
+        name: &str,
+    ) -> Option<String> {
+        let store = self.principal_store.read().await;
+        store
+            .pending_attribute_updates
+            .get(&(*user_id, name.to_string()))
+            .cloned()
+    }
+
+    pub async fn delete_pending_attribute_update(&self, user_id: &UserId, name: &str) {
+        let mut store = self.principal_store.write().await;
+        store
+            .pending_attribute_updates
+            .remove(&(*user_id, name.to_string()));
     }
 
     // ==================== Refresh Token Operations ====================
